@@ -3,8 +3,11 @@ package sqlite
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +59,29 @@ func TestLock(t *testing.T) {
 		_, _, err = second.Lock(ctx, "shared")
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.False(t, storage.IsLockLost(err))
+	})
+
+	t.Run("releases a cancelled acquisition after commit", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "locks.db")
+		first, second := lockStores(t, path)
+		first.leases.timing.ttl = time.Minute
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		connector, err := first.db.Driver().(driver.DriverContext).OpenConnector(path)
+		require.NoError(t, err)
+		db := sql.OpenDB(cancelAcquire{Connector: connector, cancel: cancel})
+		defer db.Close()
+		first.leases.db = db
+
+		_, _, err = first.Lock(ctx, "cancelled")
+		require.ErrorIs(t, err, context.Canceled)
+
+		next, stop := context.WithTimeout(t.Context(), time.Second)
+		defer stop()
+		_, unlock, err := second.Lock(next, "cancelled")
+		require.NoError(t, err)
+		unlock()
 	})
 
 	t.Run("rejects empty names", func(t *testing.T) {
@@ -201,9 +227,50 @@ func TestLock(t *testing.T) {
 	})
 }
 
+type cancelAcquire struct {
+	driver.Connector
+	cancel context.CancelFunc
+}
+
+func (c cancelAcquire) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	return cancelAcquireConn{Conn: conn, cancel: c.cancel}, err
+}
+
+type cancelAcquireConn struct {
+	driver.Conn
+	cancel context.CancelFunc
+}
+
+func (c cancelAcquireConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	_, err := c.ExecContext(ctx, query, args)
+	return nil, err
+}
+
+func (c cancelAcquireConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if !strings.HasPrefix(strings.TrimSpace(query), "INSERT INTO locks") {
+		return nil, driver.ErrSkip
+	}
+	stmt, err := c.Prepare(query)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	if _, err := stmt.(driver.StmtExecContext).ExecContext(ctx, args); err != nil {
+		return nil, err
+	}
+	// The write committed, but database/sql did not receive the result.
+	c.cancel()
+	return nil, ctx.Err()
+}
+
 func openLockStores(t *testing.T) (*rds, *rds) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "locks.db")
+	return lockStores(t, filepath.Join(t.TempDir(), "locks.db"))
+}
+
+func lockStores(t *testing.T, path string) (*rds, *rds) {
+	t.Helper()
 	registry := storage.NewRegistry()
 	firstStore, err := Open(path, registry)
 	require.NoError(t, err)
