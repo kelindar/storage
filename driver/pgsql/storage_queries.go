@@ -77,6 +77,9 @@ func (s *rds) Update(ctx context.Context, v Record) (Record, error) {
 	_, version := v.Updated()
 	urn := v.URN()
 	now := time.Now().UTC()
+	// The optimistic version must advance even if the wall clock does not.
+	expected := version.UnixNano()
+	next := max(now.UnixNano(), expected+1)
 	query := `UPDATE ` + tableOf(urn.Kind) +
 		` SET state = ?, indexed_by = ?, data = ?, updated_by = ?, updated_at = ?, expires_at = ?` +
 		` WHERE tenant = ? AND namespace = ? AND id = ? AND updated_at = ?`
@@ -85,7 +88,7 @@ func (s *rds) Update(ctx context.Context, v Record) (Record, error) {
 		return nil, fmt.Errorf("storage: begin update: %w", err)
 	}
 	defer tx.Rollback()
-	r, err := tx.ExecContext(ctx, query, state, indexOf(v), data, updatedBy, now.UnixNano(), meta.ExpiresAt, urn.Tenant, urn.Namespace, urn.ID, version.UnixNano())
+	r, err := tx.ExecContext(ctx, query, state, indexOf(v), data, updatedBy, next, meta.ExpiresAt, urn.Tenant, urn.Namespace, urn.ID, expected)
 	if err != nil {
 		return nil, fmt.Errorf("storage: unable to update, %w", err)
 	}
@@ -106,7 +109,7 @@ func (s *rds) Update(ctx context.Context, v Record) (Record, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("storage: commit update: %w", err)
 	}
-	updated := withMeta(v, meta, createdBy, updatedBy, createdAt, now)
+	updated := withMeta(v, meta, createdBy, updatedBy, createdAt, time.Unix(0, next))
 	return updated, nil
 }
 
