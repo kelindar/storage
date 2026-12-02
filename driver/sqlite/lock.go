@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -71,17 +70,16 @@ func (l *leaser) lock(ctx context.Context, name string) (context.Context, contex
 	owner := rand.Text()
 	for {
 		acquired, err := l.try(lockCtx, name, owner)
-		var task async.Task[struct{}]
-		if err == nil && acquired {
-			task = l.start(lockCtx, name, owner, cancel, stopClose)
-			registered = false
-		}
 		switch {
 		case err != nil:
 			stopClose()
 			cancel(err)
+			// The write may have committed before the driver reported the error.
+			l.release(name, owner)
 			return nil, nil, err
 		case acquired:
+			task := l.start(lockCtx, name, owner, cancel, stopClose)
+			registered = false
 			return lockCtx, func() {
 				cancel(context.Canceled)
 				_ = task.Wait()
@@ -121,27 +119,26 @@ func (l *leaser) start(ctx context.Context, name, owner string, cancel context.C
 }
 
 func (l *leaser) try(ctx context.Context, name, owner string) (bool, error) {
-	var acquired string
-	err := l.db.QueryRowContext(ctx, `
+	result, err := l.db.ExecContext(ctx, `
 		INSERT INTO locks(name, owner, expires_at)
 		VALUES (?, ?, `+databaseMillis+` + ?)
 		ON CONFLICT(name) DO UPDATE SET
 			owner = excluded.owner,
 			expires_at = excluded.expires_at
-		WHERE locks.expires_at <= `+databaseMillis+`
-		RETURNING owner`,
+		WHERE locks.expires_at <= `+databaseMillis+``,
 		name, owner, l.timing.ttl.Milliseconds(),
-	).Scan(&acquired)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return false, nil
-	case err != nil && ctx.Err() != nil:
-		return false, context.Cause(ctx)
-	case err != nil:
-		return false, fmt.Errorf("storage: acquire lock %q: %w", name, err)
-	default:
-		return acquired == owner, nil
+	)
+	if err == nil {
+		var rows int64
+		rows, err = result.RowsAffected()
+		if err == nil {
+			return rows == 1, nil
+		}
 	}
+	if cause := context.Cause(ctx); cause != nil {
+		return false, cause
+	}
+	return false, fmt.Errorf("storage: acquire lock %q: %w", name, err)
 }
 
 func (l *leaser) renewLoop(ctx context.Context, name, owner string, cancel context.CancelCauseFunc) {
