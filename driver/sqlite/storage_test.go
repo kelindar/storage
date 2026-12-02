@@ -65,6 +65,44 @@ func TestSelection(t *testing.T) {
 	})
 }
 
+func TestUpdateVersion(t *testing.T) {
+	testStorage(func(db storage.Storage, _ storage.Registry) {
+		ctx := t.Context()
+		app, err := storage.Create(ctx, db, func(app *App) error {
+			app.Name = "Original"
+			return nil
+		}, "acme", "default")
+		require.NoError(t, err)
+
+		// Model a record written before the wall clock moved backwards.
+		version := time.Now().Add(time.Hour).UnixNano()
+		backend := db.(*rds)
+		_, err = backend.db.ExecContext(ctx, `UPDATE app SET updated_at = ? WHERE id = ?`, version, app.ID)
+		require.NoError(t, err)
+		first, err := storage.Fetch[*App](ctx, db, app.URN())
+		require.NoError(t, err)
+		stale, err := storage.Fetch[*App](ctx, db, app.URN())
+		require.NoError(t, err)
+
+		first.Name = "Winning edit"
+		saved, err := storage.Update(ctx, db, first)
+		require.NoError(t, err)
+		assert.Equal(t, version+1, saved.UpdatedAt)
+		stale.Name = "Stale edit"
+		_, err = storage.Update(ctx, db, stale)
+		require.ErrorIs(t, err, storage.ErrConflict)
+
+		stored, err := storage.Fetch[*App](ctx, db, app.URN())
+		require.NoError(t, err)
+		assert.Equal(t, "Winning edit", stored.Name)
+		assert.Equal(t, saved.UpdatedAt, stored.UpdatedAt)
+		var eventTime int64
+		require.NoError(t, backend.db.QueryRowContext(ctx,
+			`SELECT created_at FROM change_log WHERE urn = ? ORDER BY seq DESC LIMIT 1`, app.URN().String()).Scan(&eventTime))
+		assert.Less(t, eventTime, version)
+	})
+}
+
 func TestSQLite(t *testing.T) {
 	t.Run("cancels reads and scans", func(t *testing.T) {
 		testStorage(func(db storage.Storage, _ storage.Registry) {

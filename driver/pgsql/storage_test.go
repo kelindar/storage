@@ -2,11 +2,14 @@ package pgsql
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kelindar/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSelection(t *testing.T) {
@@ -37,6 +40,55 @@ func TestSelection(t *testing.T) {
 	assert.Contains(t, where[2], " OR ")
 	assert.Equal(t, strings.Count(strings.Join(where, " AND "), "?"), len(args))
 	assert.ElementsMatch(t, []any{"acme", "id", "whole", "shared", "id", "shared", "name", "A"}, args)
+}
+
+func TestUpdateVersion(t *testing.T) {
+	dsn := os.Getenv("STORAGE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set STORAGE_TEST_POSTGRES_DSN to a PostgreSQL test database")
+	}
+	ctx := t.Context()
+	registry := storage.NewRegistry()
+	storage.MustRegister[*convertRecord](registry)
+	db, err := Open(dsn, registry)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	record, err := storage.Create(ctx, db, func(record *convertRecord) error {
+		record.Name = "Original"
+		return nil
+	}, "acme", "default")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := storage.Delete[*convertRecord](context.Background(), db, record.URN())
+		assert.NoError(t, err)
+	})
+
+	// Model a record written before the wall clock moved backwards.
+	version := time.Now().Add(time.Hour).UnixNano()
+	backend := db.(*rds)
+	_, err = backend.db.ExecContext(ctx, `UPDATE convert_record SET updated_at = ? WHERE id = ?`, version, record.ID)
+	require.NoError(t, err)
+	first, err := storage.Fetch[*convertRecord](ctx, db, record.URN())
+	require.NoError(t, err)
+	stale, err := storage.Fetch[*convertRecord](ctx, db, record.URN())
+	require.NoError(t, err)
+
+	first.Name = "Winning edit"
+	saved, err := storage.Update(ctx, db, first)
+	require.NoError(t, err)
+	assert.Equal(t, version+1, saved.UpdatedAt)
+	stale.Name = "Stale edit"
+	_, err = storage.Update(ctx, db, stale)
+	require.ErrorIs(t, err, storage.ErrConflict)
+
+	stored, err := storage.Fetch[*convertRecord](ctx, db, record.URN())
+	require.NoError(t, err)
+	assert.Equal(t, "Winning edit", stored.Name)
+	assert.Equal(t, saved.UpdatedAt, stored.UpdatedAt)
+	var eventTime int64
+	require.NoError(t, backend.db.QueryRowContext(ctx,
+		`SELECT created_at FROM change_log WHERE urn = ? ORDER BY seq DESC LIMIT 1`, record.URN().String()).Scan(&eventTime))
+	assert.Less(t, eventTime, version)
 }
 
 func TestStorageGuards(t *testing.T) {
