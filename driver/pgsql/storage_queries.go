@@ -129,9 +129,23 @@ func (s *rds) Fetch(ctx context.Context, urn storage.URN) (Record, error) {
 
 // Delete deletes a resource from the storage.
 func (s *rds) Delete(ctx context.Context, urn storage.URN) (Record, error) {
-	deleted, err := s.Fetch(ctx, urn)
-	if err != nil {
-		return nil, err
+	return s.delete(ctx, urn, nil)
+}
+
+// DeleteIf checks the version in the same statement that removes the row.
+func (s *rds) DeleteIf(ctx context.Context, v Record) (Record, error) {
+	_, version := v.Updated()
+	return s.delete(ctx, v.URN(), &version)
+}
+
+func (s *rds) delete(ctx context.Context, urn storage.URN, expected *time.Time) (Record, error) {
+	table := tableOf(urn.Kind)
+	const identity = " WHERE tenant = ? AND namespace = ? AND id = ?"
+	query := "DELETE FROM " + table + identity
+	args := []any{urn.Tenant, urn.Namespace, urn.ID}
+	if expected != nil {
+		query += " AND updated_at = ?"
+		args = append(args, expected.UnixNano())
 	}
 	now := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -139,14 +153,20 @@ func (s *rds) Delete(ctx context.Context, urn storage.URN) (Record, error) {
 		return nil, fmt.Errorf("storage: begin delete: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `DELETE FROM `+tableOf(urn.Kind)+` WHERE tenant = ? AND namespace = ? AND id = ?`, urn.Tenant, urn.Namespace, urn.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to delete record: %w", err)
+	row := tx.QueryRowContext(ctx, query+" RETURNING "+recordColumns, args...)
+	deleted, err := read(row.Scan, s.registry)
+	if errors.Is(err, sql.ErrNoRows) && expected != nil {
+		var found int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM "+table+identity, args[:3]...).Scan(&found)
+		if err == nil {
+			return nil, fmt.Errorf("%w (%v)", storage.ErrConflict, urn)
+		}
 	}
-	if rows, err := result.RowsAffected(); err != nil {
-		return nil, fmt.Errorf("failed to inspect deleted record: %w", err)
-	} else if rows == 0 {
-		return nil, fmt.Errorf("%w (%v)", storage.ErrNotFound, urn.String())
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w (%v)", storage.ErrNotFound, urn)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("storage: delete: %w", err)
 	}
 	if err := replaceLinks(ctx, tx, urn, nil); err != nil {
 		return nil, err

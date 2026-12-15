@@ -250,6 +250,16 @@ if storage.IsLockLost(err) {
 
 `ErrInvalid`, `ErrDeleting`, and `ErrKindNotFound` are also available for `errors.Is` checks.
 
+## Conditional deletion
+
+Pass a previously fetched or saved object to delete only the version you saw.
+
+```go
+deleted, err := storage.DeleteIf(ctx, db, document)
+```
+
+A newer version returns `storage.ErrConflict`. A missing row returns `storage.ErrNotFound`. The result contains the persisted data, ignoring unsaved edits. For blobs, the store checks the version before marking the blob for deletion and removing the file. Drivers without conditional deletion return `errors.ErrUnsupported`.
+
 ## Identity and targets
 
 Every resource has a `storage.URN` in this form:

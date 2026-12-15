@@ -137,3 +137,30 @@ func TestMatchLikeClause(t *testing.T) {
 	assert.Equal(t, "data::text ILIKE ? ESCAPE '\\'", clause)
 	assert.Equal(t, []any{"%secret%"}, args)
 }
+
+func TestDeleteIf(t *testing.T) {
+	dsn := os.Getenv("STORAGE_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set STORAGE_TEST_POSTGRES_DSN to a PostgreSQL test database")
+	}
+	ctx := t.Context()
+	registry := storage.NewRegistry()
+	storage.MustRegister[*convertRecord](registry)
+	db, err := Open(dsn, registry)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	v, err := storage.Create(ctx, db, func(*convertRecord) error { return nil }, "acme", "default")
+	require.NoError(t, err)
+	stale := *v
+	v.Name = "saved"
+	v, err = storage.Update(ctx, db, v)
+	require.NoError(t, err)
+	_, err = storage.DeleteIf(ctx, db, &stale)
+	assert.ErrorIs(t, err, storage.ErrConflict)
+	v.Name = "unsaved"
+	deleted, err := storage.DeleteIf(ctx, db, v)
+	require.NoError(t, err)
+	assert.Equal(t, "saved", deleted.Name)
+	_, err = storage.DeleteIf(ctx, db, v)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
+}

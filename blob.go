@@ -217,7 +217,7 @@ func (b *Blob) WriteTo(ctx context.Context, dst io.Writer) (int64, error) {
 	return io.Copy(dst, bytes.NewReader(data))
 }
 
-func (s *Store) deleteBlob(ctx context.Context, urn URN) (Object, error) {
+func (s *Store) deleteBlob(ctx context.Context, urn URN, expected *time.Time) (Object, error) {
 	if s == nil || s.Storage == nil || s.files == nil {
 		return nil, errors.New("blob: store is not configured")
 	}
@@ -228,19 +228,25 @@ func (s *Store) deleteBlob(ctx context.Context, urn URN) (Object, error) {
 	case len(links) != 0:
 		return nil, fmt.Errorf("%w: blob is referenced", ErrConflict)
 	}
-	if err := s.markDeleting(ctx, urn); err != nil {
+	if err := s.markDeleting(ctx, urn, expected); err != nil {
 		return nil, err
 	}
 	return s.remove(ctx, urn)
 }
 
-func (s *Store) markDeleting(ctx context.Context, urn URN) error {
+func (s *Store) markDeleting(ctx context.Context, urn URN, expected *time.Time) error {
 	blob, err := Fetch[*Blob](ctx, s.Storage, urn)
 	switch {
 	case err != nil:
 		return err
+	case expected != nil && blob.UpdatedAt != expected.UnixNano():
+		return ErrConflict
 	case blob.State == state.Deleting:
 		return nil
+	case expected != nil:
+		blob.State = state.Deleting
+		_, err = Update(ctx, s.Storage, blob)
+		return err
 	}
 	_, err = Patch[*Blob](ctx, s.Storage, urn, func(blob *Blob) error {
 		blob.State = state.Deleting
