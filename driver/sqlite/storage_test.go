@@ -882,3 +882,69 @@ func newRegistry() storage.Registry {
 	storage.MustRegister[*Owner](registry)
 	return registry
 }
+
+type uniqueRecord struct {
+	storage.Meta `kind:"unique_record" json:",inline"`
+	Key          string `json:"key"`
+}
+
+func (r *uniqueRecord) Unique() string { return r.Key }
+
+func TestUnique(t *testing.T) {
+	ctx := t.Context()
+	registry := storage.NewRegistry()
+	storage.MustRegister[*uniqueRecord](registry)
+	db := OpenEphemeral(registry)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+
+	insert := func(tenant string) *uniqueRecord {
+		v, err := storage.New[*uniqueRecord](tenant, "default")
+		require.NoError(t, err)
+		v, err = storage.Insert(ctx, db, v)
+		require.NoError(t, err)
+
+		return v
+	}
+	a, b := insert("acme"), insert("other")
+	a.Key = a.ID
+	a, err := storage.Update(ctx, db, a)
+	require.NoError(t, err)
+	_, err = storage.Insert(ctx, db, a)
+	assert.ErrorIs(t, err, storage.ErrConflict)
+
+	duplicate, err := storage.New[*uniqueRecord]("other", "default")
+	require.NoError(t, err)
+	duplicate.Key = a.Key
+	_, err = storage.Insert(ctx, db, duplicate)
+	assert.ErrorIs(t, err, storage.ErrUnique)
+	assert.NotErrorIs(t, err, storage.ErrConflict)
+
+	attempts := 0
+	_, err = storage.Patch(ctx, db, b.URN(), func(v *uniqueRecord) error {
+		attempts++
+		v.Key = a.Key
+		return nil
+	})
+	assert.ErrorIs(t, err, storage.ErrUnique)
+	assert.Equal(t, 1, attempts)
+
+	stale := *a
+	a.Key = b.ID
+	a, err = storage.Update(ctx, db, a)
+	require.NoError(t, err)
+	b.Key = stale.Key
+	b, err = storage.Update(ctx, db, b)
+	require.NoError(t, err)
+	_, err = storage.DeleteIf(ctx, db, &stale)
+	assert.ErrorIs(t, err, storage.ErrConflict)
+
+	a.Key = "unsaved"
+	deleted, err := storage.DeleteIf(ctx, db, a)
+	require.NoError(t, err)
+	assert.Equal(t, b.ID, deleted.Key)
+	_, err = storage.DeleteIf(ctx, db, a)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
+	b.Key = deleted.Key
+	_, err = storage.Update(ctx, db, b)
+	assert.NoError(t, err)
+}

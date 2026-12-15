@@ -621,3 +621,16 @@ func newStatefulRegistry() storage.Registry {
 	})
 	return registry
 }
+
+func TestDeleteIf(t *testing.T) {
+	ctx := t.Context()
+	store := storage.NewStore(sqlite.OpenEphemeral(newRegistry()), &storage.Memory{})
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	app, err := storage.Create(ctx, store, func(*App) error { return nil }, "acme", "default")
+	require.NoError(t, err)
+	_, err = storage.DeleteIf(ctx, struct{ storage.Storage }{store}, app)
+	assert.ErrorIs(t, err, errors.ErrUnsupported)
+	deleted, err := storage.DeleteIf(ctx, store, app)
+	require.NoError(t, err)
+	assert.Equal(t, app.URN(), deleted.URN())
+}

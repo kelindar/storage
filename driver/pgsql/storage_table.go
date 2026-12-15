@@ -3,8 +3,10 @@ package pgsql
 import (
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/kelindar/storage"
+	"github.com/kelindar/storage/internal/unique"
 	"github.com/rs/xid"
 )
 
@@ -30,6 +32,25 @@ func autoMigrate(db *database, registry storage.Registry) error {
 			repairEmptyIDs(db, table),
 		); err != nil {
 			return err
+		}
+		if !reflect.PointerTo(t.Type).Implements(reflect.TypeFor[storage.Unique]()) {
+			continue
+		}
+		exists, err := columnExists(db, label, "unique_key")
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		err = unique.Migrate(db.DB, table, quoteIdent(label+"_idx_unique"), recordColumns, func(scan func(...any) error) (Record, error) {
+			return read(scan, registry)
+		})
+		if isUniqueViolation(err) {
+			return fmt.Errorf("%w: existing keys in %s", storage.ErrUnique, table)
+		}
+		if err != nil {
+			return fmt.Errorf("storage: migrate unique keys for %s: %w", table, err)
 		}
 	}
 	return nil

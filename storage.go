@@ -105,7 +105,16 @@ func (s *Store) Delete(ctx context.Context, urn URN) (Object, error) {
 	case urn.Kind != KindBlob:
 		return s.Storage.Delete(ctx, urn)
 	}
-	return s.deleteBlob(ctx, urn)
+	return s.deleteBlob(ctx, urn, nil)
+}
+
+// DeleteIf removes the stored version of v, preserving the Blob deletion lifecycle.
+func (s *Store) DeleteIf(ctx context.Context, v Object) (Object, error) {
+	if v.URN().Kind == KindBlob {
+		_, version := v.Updated()
+		return s.deleteBlob(ctx, v.URN(), &version)
+	}
+	return DeleteIf(ctx, s.Storage, v)
 }
 
 func (s *Store) bind(object Object) Object {
@@ -227,6 +236,23 @@ func Delete[T Object](ctx context.Context, db Storage, urn URN) (T, error) {
 		return defaultOf[T](), err
 	}
 
+	return out.(T), nil
+}
+
+// DeleteIf deletes v only if its stored version still matches and returns the
+// persisted object. It returns ErrConflict for a stale version, ErrNotFound
+// for a missing row, or errors.ErrUnsupported for drivers without DeleteIf.
+func DeleteIf[T Object](ctx context.Context, db Storage, v T) (T, error) {
+	driver, ok := db.(interface {
+		DeleteIf(context.Context, Object) (Object, error)
+	})
+	if !ok {
+		return defaultOf[T](), fmt.Errorf("storage: conditional delete: %w", errors.ErrUnsupported)
+	}
+	out, err := driver.DeleteIf(ctx, v)
+	if err != nil {
+		return defaultOf[T](), err
+	}
 	return out.(T), nil
 }
 

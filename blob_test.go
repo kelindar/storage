@@ -496,3 +496,24 @@ func (f *failingFiles) Delete(ctx context.Context, key string) error {
 type failWriter struct{}
 
 func (failWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestBlobDeleteIf(t *testing.T) {
+	ctx := t.Context()
+	files := &storage.Memory{}
+	store := storage.NewStore(sqlite.OpenEphemeral(newRegistry()), files)
+	t.Cleanup(func() { assert.NoError(t, store.Close()) })
+	blob, err := store.Upload(ctx, storage.URN{Tenant: "acme", Namespace: "default"}, "text/plain", []byte("hello"))
+	require.NoError(t, err)
+	stale := *blob
+	blob, err = storage.Update(ctx, store, blob)
+	require.NoError(t, err)
+	_, err = storage.DeleteIf(ctx, store, &stale)
+	assert.ErrorIs(t, err, storage.ErrConflict)
+	data, err := blob.Read(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "hello", string(data))
+	_, err = storage.DeleteIf(ctx, store, blob)
+	require.NoError(t, err)
+	_, err = files.Open(blob.ObjectKey)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
+}

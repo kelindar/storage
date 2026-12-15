@@ -28,19 +28,31 @@ func (s *rds) Insert(ctx context.Context, v Record) (Record, error) {
 
 	urn := v.URN()
 	now := time.Now().UTC()
+	columns, values := "", ""
+	args := []any{urn.Tenant, urn.ID, urn.Namespace, state, indexOf(v), data, createdBy, createdBy, now.UnixNano(), now.UnixNano(), meta.ExpiresAt}
+	if u, ok := v.(storage.Unique); ok {
+		columns, values = ", unique_key", ", NULLIF(?, '')"
+		args = append(args, u.Unique())
+	}
 	query := `INSERT INTO ` + tableOf(urn.Kind) +
-		` (tenant, id, namespace, state, indexed_by, data, created_by, updated_by, created_at, updated_at, expires_at)` +
-		` VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		` (tenant, id, namespace, state, indexed_by, data, created_by, updated_by, created_at, updated_at, expires_at` + columns + `)` +
+		` VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?` + values + `) ON CONFLICT (id) DO NOTHING`
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("storage: begin insert: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, query, urn.Tenant, urn.ID, urn.Namespace, state, indexOf(v), data, createdBy, createdBy, now.UnixNano(), now.UnixNano(), meta.ExpiresAt); err != nil {
-		if errors.Is(err, sqlite3.CONSTRAINT_PRIMARYKEY) || errors.Is(err, sqlite3.CONSTRAINT_UNIQUE) {
-			return nil, fmt.Errorf("%w (%v)", storage.ErrConflict, urn.String())
-		}
+	result, err := tx.ExecContext(ctx, query, args...)
+	if errors.Is(err, sqlite3.CONSTRAINT_UNIQUE) {
+		return nil, fmt.Errorf("%w (%v)", storage.ErrUnique, urn)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("storage: unable to insert, %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, fmt.Errorf("%w (%v)", storage.ErrConflict, urn)
 	}
 	links, err := walk.Links(v)
 	if err != nil {
@@ -81,15 +93,26 @@ func (s *rds) Update(ctx context.Context, v Record) (Record, error) {
 	// The optimistic version must advance even if the wall clock does not.
 	expected := version.UnixNano()
 	next := max(now.UnixNano(), expected+1)
+	set := ""
+	args := make([]any, 0, 11)
+	args = append(args, state, indexOf(v), data, updatedBy, next, meta.ExpiresAt)
+	if u, ok := v.(storage.Unique); ok {
+		set = ", unique_key = NULLIF(?, '')"
+		args = append(args, u.Unique())
+	}
+	args = append(args, urn.Tenant, urn.Namespace, urn.ID, expected)
 	query := `UPDATE ` + tableOf(urn.Kind) +
-		` SET state = ?, indexed_by = ?, data = ?, updated_by = ?, updated_at = ?, expires_at = ?` +
+		` SET state = ?, indexed_by = ?, data = ?, updated_by = ?, updated_at = ?, expires_at = ?` + set +
 		` WHERE tenant = ? AND namespace = ? AND id = ? AND updated_at = ?`
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("storage: begin update: %w", err)
 	}
 	defer tx.Rollback()
-	r, err := tx.ExecContext(ctx, query, state, indexOf(v), data, updatedBy, next, meta.ExpiresAt, urn.Tenant, urn.Namespace, urn.ID, expected)
+	r, err := tx.ExecContext(ctx, query, args...)
+	if errors.Is(err, sqlite3.CONSTRAINT_UNIQUE) {
+		return nil, fmt.Errorf("%w (%v)", storage.ErrUnique, urn)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("storage: unable to update, %w", err)
 	}
@@ -130,9 +153,22 @@ func (s *rds) Fetch(ctx context.Context, urn storage.URN) (Record, error) {
 
 // Delete deletes a resource from the storage.
 func (s *rds) Delete(ctx context.Context, urn storage.URN) (Record, error) {
-	deleted, err := s.Fetch(ctx, urn)
-	if err != nil {
-		return nil, err
+	return s.delete(ctx, urn, nil)
+}
+
+// DeleteIf checks the version in the same statement that removes the row.
+func (s *rds) DeleteIf(ctx context.Context, v Record) (Record, error) {
+	_, version := v.Updated()
+	return s.delete(ctx, v.URN(), &version)
+}
+
+func (s *rds) delete(ctx context.Context, urn storage.URN, expected *time.Time) (Record, error) {
+	table := tableOf(urn.Kind)
+	query := "DELETE FROM " + table + " WHERE tenant = ? AND namespace = ? AND id = ?"
+	args := []any{urn.Tenant, urn.Namespace, urn.ID}
+	if expected != nil {
+		query += " AND updated_at = ?"
+		args = append(args, expected.UnixNano())
 	}
 	now := time.Now().UTC()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -140,14 +176,20 @@ func (s *rds) Delete(ctx context.Context, urn storage.URN) (Record, error) {
 		return nil, fmt.Errorf("storage: begin delete: %w", err)
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `DELETE FROM `+tableOf(urn.Kind)+` WHERE tenant = ? AND namespace = ? AND id = ?`, urn.Tenant, urn.Namespace, urn.ID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to delete record: %w", err)
+	row := tx.QueryRowContext(ctx, query+" RETURNING "+recordColumns, args...)
+	deleted, err := read(row.Scan, s.registry)
+	if errors.Is(err, sql.ErrNoRows) && expected != nil {
+		var found int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM "+table+" WHERE tenant = ? AND namespace = ? AND id = ?", args[:3]...).Scan(&found)
+		if err == nil {
+			return nil, fmt.Errorf("%w (%v)", storage.ErrConflict, urn)
+		}
 	}
-	if rows, err := result.RowsAffected(); err != nil {
-		return nil, fmt.Errorf("failed to inspect deleted record: %w", err)
-	} else if rows == 0 {
-		return nil, fmt.Errorf("%w (%v)", storage.ErrNotFound, urn.String())
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w (%v)", storage.ErrNotFound, urn)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("storage: delete: %w", err)
 	}
 	if err := replaceLinks(ctx, tx, urn, nil); err != nil {
 		return nil, err
