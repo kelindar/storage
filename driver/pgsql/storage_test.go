@@ -138,78 +138,29 @@ func TestMatchLikeClause(t *testing.T) {
 	assert.Equal(t, []any{"%secret%"}, args)
 }
 
-type uniqueRecord struct {
-	storage.Meta `kind:"unique_record" json:",inline"`
-	Key          string `json:"key"`
-}
-
-func (r *uniqueRecord) Unique() string { return r.Key }
-
-func TestUnique(t *testing.T) {
-	ctx := t.Context()
-	registry := storage.NewRegistry()
-	storage.MustRegister[*uniqueRecord](registry)
+func TestDeleteIf(t *testing.T) {
 	dsn := os.Getenv("STORAGE_TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("set STORAGE_TEST_POSTGRES_DSN to a PostgreSQL test database")
 	}
-	db, openErr := Open(dsn, registry)
-	require.NoError(t, openErr)
+	ctx := t.Context()
+	registry := storage.NewRegistry()
+	storage.MustRegister[*convertRecord](registry)
+	db, err := Open(dsn, registry)
+	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
-
-	insert := func(tenant string) *uniqueRecord {
-		v, err := storage.New[*uniqueRecord](tenant, "default")
-		require.NoError(t, err)
-		v, err = storage.Insert(ctx, db, v)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_, err := db.Delete(context.Background(), v.URN())
-			if !storage.IsNotFound(err) {
-				assert.NoError(t, err)
-			}
-		})
-		return v
-	}
-	a, b := insert("acme"), insert("other")
-	a.Key = a.ID
-	a, err := storage.Update(ctx, db, a)
+	v, err := storage.Create(ctx, db, func(*convertRecord) error { return nil }, "acme", "default")
 	require.NoError(t, err)
-	_, err = storage.Insert(ctx, db, a)
-	assert.ErrorIs(t, err, storage.ErrConflict)
-
-	duplicate, err := storage.New[*uniqueRecord]("other", "default")
-	require.NoError(t, err)
-	duplicate.Key = a.Key
-	_, err = storage.Insert(ctx, db, duplicate)
-	assert.ErrorIs(t, err, storage.ErrUnique)
-	assert.NotErrorIs(t, err, storage.ErrConflict)
-
-	attempts := 0
-	_, err = storage.Patch(ctx, db, b.URN(), func(v *uniqueRecord) error {
-		attempts++
-		v.Key = a.Key
-		return nil
-	})
-	assert.ErrorIs(t, err, storage.ErrUnique)
-	assert.Equal(t, 1, attempts)
-
-	stale := *a
-	a.Key = b.ID
-	a, err = storage.Update(ctx, db, a)
-	require.NoError(t, err)
-	b.Key = stale.Key
-	b, err = storage.Update(ctx, db, b)
+	stale := *v
+	v.Name = "saved"
+	v, err = storage.Update(ctx, db, v)
 	require.NoError(t, err)
 	_, err = storage.DeleteIf(ctx, db, &stale)
 	assert.ErrorIs(t, err, storage.ErrConflict)
-
-	a.Key = "unsaved"
-	deleted, err := storage.DeleteIf(ctx, db, a)
+	v.Name = "unsaved"
+	deleted, err := storage.DeleteIf(ctx, db, v)
 	require.NoError(t, err)
-	assert.Equal(t, b.ID, deleted.Key)
-	_, err = storage.DeleteIf(ctx, db, a)
+	assert.Equal(t, "saved", deleted.Name)
+	_, err = storage.DeleteIf(ctx, db, v)
 	assert.ErrorIs(t, err, storage.ErrNotFound)
-	b.Key = deleted.Key
-	_, err = storage.Update(ctx, db, b)
-	assert.NoError(t, err)
 }

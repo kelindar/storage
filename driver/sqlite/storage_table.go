@@ -4,12 +4,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 
 	"github.com/kelindar/storage"
-	"github.com/kelindar/storage/internal/unique"
-	sqlite3 "github.com/ncruces/go-sqlite3"
 	"github.com/rs/xid"
 )
 
@@ -40,25 +37,6 @@ func autoMigrate(db *sql.DB, registry storage.Registry, configs map[storage.Kind
 			repairEmptyIDs(db, table),
 		); err != nil {
 			return err
-		}
-		if !reflect.PointerTo(t.Type).Implements(reflect.TypeFor[storage.Unique]()) {
-			continue
-		}
-		exists, err := columnExists(db, label, "unique_key")
-		if err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		err = unique.Migrate(db, table, quoteIdent(label+"_idx_unique"), recordColumns, func(scan func(...any) error) (Record, error) {
-			return read(scan, registry)
-		})
-		if errors.Is(err, sqlite3.CONSTRAINT_UNIQUE) {
-			return fmt.Errorf("%w: existing keys in %s", storage.ErrUnique, table)
-		}
-		if err != nil {
-			return fmt.Errorf("storage: migrate unique keys for %s: %w", table, err)
 		}
 	}
 	return nil

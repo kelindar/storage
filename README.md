@@ -250,23 +250,6 @@ if storage.IsLockLost(err) {
 
 `ErrInvalid`, `ErrDeleting`, and `ErrKindNotFound` are also available for `errors.Is` checks.
 
-## Unique keys
-
-SQLite and PostgreSQL enforce each nonempty `Unique()` key across a resource kind. Include the tenant or namespace in the key to narrow its scope.
-
-```go
-func (u *User) Unique() string {
-    if u.Service {
-        return ""
-    }
-    return u.Tenant + "/" + strings.ToLower(strings.TrimSpace(u.Email))
-}
-```
-
-Use stable, persisted fields and an unambiguous encoding. An empty key releases the reservation. `Index()` stays independent. Duplicate keys return `storage.ErrUnique` without retrying `Patch`. Duplicate IDs still return `storage.ErrConflict` so `Upsert` can patch the existing resource.
-
-On first open with `Unique()`, the driver backfills existing keys and rolls back that migration if keys collide. Stop older writers before enabling this feature. Changing or removing the key function later requires a data migration.
-
 ## Conditional deletion
 
 Pass a previously fetched or saved object to delete only the version you saw.

@@ -626,11 +626,22 @@ func TestDeleteIf(t *testing.T) {
 	ctx := t.Context()
 	store := storage.NewStore(sqlite.OpenEphemeral(newRegistry()), &storage.Memory{})
 	t.Cleanup(func() { assert.NoError(t, store.Close()) })
-	app, err := storage.Create(ctx, store, func(*App) error { return nil }, "acme", "default")
+	v, err := storage.Create(ctx, store, func(*Deployment) error { return nil }, "acme", "default")
 	require.NoError(t, err)
-	_, err = storage.DeleteIf(ctx, struct{ storage.Storage }{store}, app)
+	_, err = storage.DeleteIf(ctx, struct{ storage.Storage }{store}, v)
 	assert.ErrorIs(t, err, errors.ErrUnsupported)
-	deleted, err := storage.DeleteIf(ctx, store, app)
+
+	stale := *v
+	v.Env = "saved"
+	v, err = storage.Update(ctx, store, v)
 	require.NoError(t, err)
-	assert.Equal(t, app.URN(), deleted.URN())
+	_, err = storage.DeleteIf(ctx, store, &stale)
+	assert.ErrorIs(t, err, storage.ErrConflict)
+
+	v.Env = "unsaved"
+	deleted, err := storage.DeleteIf(ctx, store, v)
+	require.NoError(t, err)
+	assert.Equal(t, "saved", deleted.Env)
+	_, err = storage.DeleteIf(ctx, store, v)
+	assert.ErrorIs(t, err, storage.ErrNotFound)
 }

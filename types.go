@@ -26,7 +26,6 @@ var (
 
 var (
 	ErrNotFound          = errors.New("storage: document was not found")
-	ErrUnique            = errors.New("storage: duplicate unique key")
 	ErrConflict          = errors.New("storage: write conflict")
 	ErrInvalidTransition = errors.New("storage: invalid state transition")
 	ErrDeleting          = errors.New("storage: content is deleting")
@@ -84,12 +83,6 @@ type Change struct {
 }
 
 // ---------------------------------- Indexer ----------------------------------
-
-// Unique supplies a stable key from persisted fields. Nonempty keys must be
-// unique across all tenants and namespaces of the kind. An empty key opts out.
-type Unique interface {
-	Unique() string
-}
 
 // Indexer represents a resource that provides an index.
 type Indexer interface {
